@@ -6,6 +6,10 @@
  * (core/busy, core/place) and moves / hides / shows the chosen camera scene
  * item in the chosen scene.
  *
+ * In studio mode with "Duplicate Scene" (the OBS default), Program shows a
+ * private copy of the scene with its own scene items. Both the original (edit
+ * / preview) scene and that copy are driven, each as a separate "view".
+ *
  * Threads: video_tick, video_render and (deferred) update all run on the
  * graphics thread. Properties callbacks run on the UI thread, hotkeys on
  * the hotkey thread (they only set atomic request flags) and filter_remove
@@ -106,6 +110,18 @@ struct anim {
 	double ox, oy; /* item pos minus box top-left, fixed for the move */
 };
 
+enum view_id {
+	VIEW_EDIT = 0, /* the scene chosen in the settings */
+	VIEW_PROGRAM,  /* studio mode's copy of it on Program, if any */
+	VIEW_COUNT,
+};
+
+/* Placement state of the camera item in one scene instance. */
+struct view {
+	struct place_state pstate;
+	struct anim anim;
+};
+
 /* Canvas <-> filter-input pixel mapping for the content scene item. */
 struct content_map {
 	struct matrix4 inv;           /* canvas -> item texture (cropped) space */
@@ -140,7 +156,9 @@ struct sidestep_filter {
 
 	/* runtime */
 	obs_weak_source_t *scene_weak;
-	struct place_state pstate;
+	obs_weak_source_t *program_weak; /* last Program copy seen */
+	int camera_ordinal;              /* among items showing same-named sources */
+	struct view views[VIEW_COUNT];
 	struct busy_analyzer *busy;
 	struct sidestep_capture *capture;
 	struct sidestep_overlay *overlay;
@@ -154,7 +172,6 @@ struct sidestep_filter {
 	uint64_t next_check_ns;
 	uint64_t unsettled_since; /* 0 = settled */
 	bool new_content;         /* next settled decision follows a change */
-	struct anim anim;
 	bool was_enabled;
 	bool paused;
 	enum sidestep_status status;
@@ -200,6 +217,79 @@ static bool find_source_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *para
 	return true;
 }
 
+struct find_name_data {
+	const char *name;
+	int skip; /* matches to pass over */
+	obs_sceneitem_t *item;
+};
+
+static bool find_name_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	struct find_name_data *d = param;
+	UNUSED_PARAMETER(scene);
+	const char *name = obs_source_get_name(obs_sceneitem_get_source(item));
+	if (name && strcmp(name, d->name) == 0 && d->skip-- == 0) {
+		d->item = item;
+		obs_sceneitem_addref(item);
+		return false;
+	}
+	return true;
+}
+
+/* The `skip`th (from 0) item showing a source called `name`; adds a ref. */
+static obs_sceneitem_t *find_item_by_name(obs_scene_t *scene, const char *name, int skip)
+{
+	struct find_name_data d = {.name = name, .skip = skip};
+	if (name && *name)
+		obs_scene_enum_items(scene, find_name_cb, &d);
+	return d.item;
+}
+
+static obs_sceneitem_t *find_item_by_source(obs_scene_t *scene, obs_source_t *source)
+{
+	struct find_source_data d = {.source = source};
+	obs_scene_enum_items(scene, find_source_cb, &d);
+	return d.item;
+}
+
+struct ordinal_data {
+	obs_sceneitem_t *item;
+	const char *name;
+	int ordinal;
+};
+
+static bool ordinal_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	struct ordinal_data *d = param;
+	UNUSED_PARAMETER(scene);
+	if (item == d->item)
+		return false;
+	const char *name = obs_source_get_name(obs_sceneitem_get_source(item));
+	if (name && strcmp(name, d->name) == 0)
+		d->ordinal++;
+	return true;
+}
+
+/* How many earlier items show a source with the same name as `item`'s. */
+static int item_ordinal(obs_scene_t *scene, obs_sceneitem_t *item)
+{
+	struct ordinal_data d = {.item = item, .name = obs_source_get_name(obs_sceneitem_get_source(item))};
+	if (d.name)
+		obs_scene_enum_items(scene, ordinal_cb, &d);
+	return d.ordinal;
+}
+
+static enum sidestep_status check_items(const struct targets *t)
+{
+	if (!t->content)
+		return ST_CONTENT_MISSING;
+	if (t->content == t->cam)
+		return ST_SAME_ITEM;
+	if (item_rotated(t->cam) || item_rotated(t->content))
+		return ST_ROTATED;
+	return ST_OK;
+}
+
 /* Find the camera (by id, then by source name) and the item showing
  * `parent` (top level only) in `scene`. Refs in *t; *found_id updated. */
 static enum sidestep_status resolve_items(obs_scene_t *scene, int64_t cam_id, const char *cam_name,
@@ -219,16 +309,8 @@ static enum sidestep_status resolve_items(obs_scene_t *scene, int64_t cam_id, co
 	if (!parent)
 		return ST_CONTENT_MISSING;
 
-	struct find_source_data d = {.source = parent};
-	obs_scene_enum_items(scene, find_source_cb, &d);
-	t->content = d.item;
-	if (!t->content)
-		return ST_CONTENT_MISSING;
-	if (t->content == t->cam)
-		return ST_SAME_ITEM;
-	if (item_rotated(t->cam) || item_rotated(t->content))
-		return ST_ROTATED;
-	return ST_OK;
+	t->content = find_item_by_source(scene, parent);
+	return check_items(t);
 }
 
 /* Scene by name: fills t->scene_src / t->scene. */
@@ -288,6 +370,7 @@ static enum sidestep_status resolve_targets(struct sidestep_filter *f, struct ta
 	/* Keep the stored identity in sync (found by name after a load, or
 	 * the camera source was renamed). */
 	if (t->cam) {
+		f->camera_ordinal = item_ordinal(t->scene, t->cam);
 		const char *name = obs_source_get_name(obs_sceneitem_get_source(t->cam));
 		bool name_changed = name && (!f->camera_name || strcmp(name, f->camera_name) != 0);
 		if (id != f->camera_id || name_changed) {
@@ -303,6 +386,55 @@ static enum sidestep_status resolve_targets(struct sidestep_filter *f, struct ta
 		}
 	}
 	return st;
+}
+
+/* Studio mode's "Duplicate Scene" puts a private copy of the scene on
+ * Program, made at transition time. If Program is showing such a copy of the
+ * chosen scene, fill *t with it (lock held; call after resolve_targets).
+ * Item ids differ in the copy, so items are matched by source. */
+static enum sidestep_status resolve_program(struct sidestep_filter *f, struct targets *t)
+{
+	memset(t, 0, sizeof(*t));
+
+	/* "Duplicate Sources" also copies the content source and this filter
+	 * with it; only the original filter drives Program. */
+	obs_source_t *parent = obs_filter_get_parent(f->context);
+	if (!parent || obs_obj_is_private(parent) || !f->scene_name)
+		return ST_SCENE_MISSING;
+
+	obs_source_t *transition = obs_get_output_source(0);
+	obs_source_t *src = NULL;
+	if (transition && obs_source_get_type(transition) == OBS_SOURCE_TYPE_TRANSITION)
+		src = obs_transition_get_active_source(transition);
+	obs_source_release(transition);
+
+	const char *name = src ? obs_source_get_name(src) : NULL;
+	if (!name || !obs_obj_is_private(src) || !obs_scene_from_source(src) || strcmp(name, f->scene_name) != 0) {
+		obs_source_release(src);
+		return ST_SCENE_MISSING;
+	}
+	t->scene_src = src;
+	t->scene = obs_scene_from_source(src);
+
+	t->cam = find_item_by_name(t->scene, f->camera_name, f->camera_ordinal);
+	if (!t->cam)
+		return ST_CAMERA_MISSING;
+
+	t->content = find_item_by_source(t->scene, parent);
+	if (!t->content) /* duplicated source: same name */
+		t->content = find_item_by_name(t->scene, obs_source_get_name(parent), 0);
+	return check_items(t);
+}
+
+/* A new copy on Program was just cloned from the edit scene, so it carries on
+ * from the edit view's state (including any move in progress). */
+static void track_program(struct sidestep_filter *f, obs_source_t *src)
+{
+	if (!src || (f->program_weak && obs_weak_source_references_source(f->program_weak, src)))
+		return;
+	obs_weak_source_release(f->program_weak);
+	f->program_weak = obs_source_get_weak_source(src);
+	f->views[VIEW_PROGRAM] = f->views[VIEW_EDIT];
 }
 
 /* Bounding box of an item on the canvas (top-left, size). */
@@ -503,13 +635,13 @@ static double image_rect(void *param, double x, double y, double w, double h)
 /* ------------------------------------------------------------------------- */
 /* Actions                                                                   */
 
-static void anim_start(struct sidestep_filter *f, obs_sceneitem_t *cam, double x, double y, uint64_t now)
+static void anim_start(struct anim *a, obs_sceneitem_t *cam, double x, double y, uint64_t dur_ns, uint64_t now)
 {
 	double bx, by, bw, bh;
 	struct vec2 pos;
 
-	if (!f->anim_ns) {
-		f->anim.active = false;
+	if (!dur_ns) {
+		a->active = false;
 		item_set_box_tl(cam, x, y);
 		return;
 	}
@@ -518,20 +650,19 @@ static void anim_start(struct sidestep_filter *f, obs_sceneitem_t *cam, double x
 	 * if libobs defers the transform update (e.g. during a UI drag). */
 	item_box(cam, &bx, &by, &bw, &bh);
 	obs_sceneitem_get_pos(cam, &pos);
-	f->anim.ox = pos.x - bx;
-	f->anim.oy = pos.y - by;
-	f->anim.active = true;
-	f->anim.start_ns = now;
-	f->anim.dur_ns = f->anim_ns;
-	f->anim.fx = bx;
-	f->anim.fy = by;
-	f->anim.tx = x;
-	f->anim.ty = y;
+	a->ox = pos.x - bx;
+	a->oy = pos.y - by;
+	a->active = true;
+	a->start_ns = now;
+	a->dur_ns = dur_ns;
+	a->fx = bx;
+	a->fy = by;
+	a->tx = x;
+	a->ty = y;
 }
 
-static void anim_step(struct sidestep_filter *f, obs_sceneitem_t *cam, uint64_t now)
+static void anim_step(struct anim *a, obs_sceneitem_t *cam, uint64_t now)
 {
-	struct anim *a = &f->anim;
 	double t = a->dur_ns ? (double)(now - a->start_ns) / (double)a->dur_ns : 1.0;
 	if (t >= 1.0) {
 		t = 1.0;
@@ -547,27 +678,44 @@ static void anim_step(struct sidestep_filter *f, obs_sceneitem_t *cam, uint64_t 
 /* Move the camera to its 1st choice and show it (lock held). */
 static void restore_camera(struct sidestep_filter *f)
 {
-	struct targets t;
-	resolve_targets(f, &t);
-	f->anim.active = false;
+	/* A copy of this filter on a duplicated source must leave the camera
+	 * alone (it is removed whenever Program drops that copy). */
+	obs_source_t *parent = obs_filter_get_parent(f->context);
+	if (parent && obs_obj_is_private(parent))
+		return;
 
-	if (t.cam) {
-		double cw, ch, bx, by, bw, bh, x, y;
-		canvas_size(&cw, &ch);
-		item_box(t.cam, &bx, &by, &bw, &bh);
-		if (place_anchor_pos(f->pcfg.choices[0], &f->pcfg, cw, ch, bw, bh, &x, &y))
-			item_set_box_tl(t.cam, x, y);
-		obs_sceneitem_set_visible(t.cam, true);
+	struct targets t[VIEW_COUNT];
+	resolve_targets(f, &t[VIEW_EDIT]);
+	resolve_program(f, &t[VIEW_PROGRAM]);
+
+	for (int i = 0; i < VIEW_COUNT; i++) {
+		f->views[i].anim.active = false;
+
+		if (t[i].cam) {
+			double cw, ch, bx, by, bw, bh, x, y;
+			canvas_size(&cw, &ch);
+			item_box(t[i].cam, &bx, &by, &bw, &bh);
+			if (place_anchor_pos(f->pcfg.choices[0], &f->pcfg, cw, ch, bw, bh, &x, &y))
+				item_set_box_tl(t[i].cam, x, y);
+			obs_sceneitem_set_visible(t[i].cam, true);
+		}
+		targets_release(&t[i]);
 	}
-	targets_release(&t);
+}
+
+static void reset_views(struct sidestep_filter *f)
+{
+	for (int i = 0; i < VIEW_COUNT; i++) {
+		place_state_reset(&f->views[i].pstate);
+		f->views[i].anim.active = false;
+	}
 }
 
 static void reset_runtime(struct sidestep_filter *f)
 {
-	place_state_reset(&f->pstate);
+	reset_views(f);
 	if (f->busy)
 		busy_reset_history(f->busy);
-	f->anim.active = false;
 	f->awaiting = false;
 	f->want_capture = false;
 	f->next_check_ns = 0;
@@ -625,7 +773,8 @@ static void push_report(struct sidestep_filter *f, const struct content_map *map
 }
 
 /* Returns false if no decision could be made (nothing evaluated). */
-static bool decide(struct sidestep_filter *f, struct targets *t, uint64_t now, bool new_content)
+static bool decide(struct sidestep_filter *f, struct view *v, struct targets *t, uint64_t now, bool new_content,
+		   bool report)
 {
 	obs_source_t *parent = obs_filter_get_parent(f->context);
 	obs_source_t *target = obs_filter_get_target(f->context);
@@ -646,8 +795,8 @@ static bool decide(struct sidestep_filter *f, struct targets *t, uint64_t now, b
 	in.now_ns = now;
 	canvas_size(&in.canvas_w, &in.canvas_h);
 	item_box(t->cam, &bx, &by, &in.cam_w, &in.cam_h);
-	in.cam_x = f->anim.active ? f->anim.tx : bx;
-	in.cam_y = f->anim.active ? f->anim.ty : by;
+	in.cam_x = v->anim.active ? v->anim.tx : bx;
+	in.cam_y = v->anim.active ? v->anim.ty : by;
 	in.cam_visible = obs_sceneitem_visible(t->cam);
 	in.score = score_rect;
 	in.score_ctx = &sc;
@@ -657,17 +806,17 @@ static bool decide(struct sidestep_filter *f, struct targets *t, uint64_t now, b
 	if (in.cam_w < 1.0 || in.cam_h < 1.0)
 		return false;
 
-	struct place_decision d = place_evaluate(&f->pstate, &f->pcfg, &in);
+	struct place_decision d = place_evaluate(&v->pstate, &f->pcfg, &in);
 
 	switch (d.action) {
 	case PLACE_ACTION_MOVE:
-		anim_start(f, t->cam, d.x, d.y, now);
+		anim_start(&v->anim, t->cam, d.x, d.y, f->anim_ns, now);
 		break;
 	case PLACE_ACTION_HIDE:
 		obs_sceneitem_set_visible(t->cam, false);
 		break;
 	case PLACE_ACTION_SHOW:
-		f->anim.active = false;
+		v->anim.active = false;
 		item_set_box_tl(t->cam, d.x, d.y);
 		obs_sceneitem_set_visible(t->cam, true);
 		break;
@@ -675,14 +824,14 @@ static bool decide(struct sidestep_filter *f, struct targets *t, uint64_t now, b
 		break;
 	}
 
-	if (f->debug)
+	if (f->debug && report)
 		push_report(f, &map, &d);
 	return true;
 }
 
 /* A captured frame arrived: analyse, apply the transition guard, decide. */
-static void process_frame(struct sidestep_filter *f, struct targets *t, uint32_t w, uint32_t h, uint64_t ts,
-			  uint64_t now)
+static void process_frame(struct sidestep_filter *f, struct targets t[VIEW_COUNT],
+			  const enum sidestep_status st[VIEW_COUNT], uint32_t w, uint32_t h, uint64_t ts, uint64_t now)
 {
 	if (f->busy && (f->busy->w != w || f->busy->h != h)) {
 		busy_destroy(f->busy);
@@ -728,11 +877,24 @@ static void process_frame(struct sidestep_filter *f, struct targets *t, uint32_t
 		sidestep_overlay_set_status(f->overlay, false, false);
 	}
 
-	if (!decide(f, t, now, new_content) && new_content)
+	bool decided = false;
+	for (int i = 0; i < VIEW_COUNT; i++) {
+		if (st[i] == ST_OK && decide(f, &f->views[i], &t[i], now, new_content, i == VIEW_EDIT))
+			decided = true;
+	}
+	if (!decided && new_content)
 		f->new_content = true; /* keep it for the next decision */
 }
 
-static void handle_hotkeys(struct sidestep_filter *f, obs_sceneitem_t *cam)
+static void set_cameras_visible(struct targets t[VIEW_COUNT], bool visible)
+{
+	for (int i = 0; i < VIEW_COUNT; i++) {
+		if (t[i].cam)
+			obs_sceneitem_set_visible(t[i].cam, visible);
+	}
+}
+
+static void handle_hotkeys(struct sidestep_filter *f, struct targets t[VIEW_COUNT])
 {
 	if (os_atomic_exchange_bool(&f->req_pause_toggle, false)) {
 		f->paused = !f->paused;
@@ -741,13 +903,12 @@ static void handle_hotkeys(struct sidestep_filter *f, obs_sceneitem_t *cam)
 	}
 	if (os_atomic_exchange_bool(&f->req_hide, false)) {
 		f->paused = true;
-		f->anim.active = false;
-		if (cam)
-			obs_sceneitem_set_visible(cam, false);
+		for (int i = 0; i < VIEW_COUNT; i++)
+			f->views[i].anim.active = false;
+		set_cameras_visible(t, false);
 	}
 	if (os_atomic_exchange_bool(&f->req_show, false)) {
-		if (cam)
-			obs_sceneitem_set_visible(cam, true);
+		set_cameras_visible(t, true);
 		f->paused = false;
 		reset_runtime(f);
 	}
@@ -757,7 +918,8 @@ static void sidestep_tick(void *data, float seconds)
 {
 	struct sidestep_filter *f = data;
 	const uint64_t now = os_gettime_ns();
-	struct targets t;
+	struct targets t[VIEW_COUNT];
+	enum sidestep_status st[VIEW_COUNT];
 	UNUSED_PARAMETER(seconds);
 
 	pthread_mutex_lock(&f->lock);
@@ -777,17 +939,22 @@ static void sidestep_tick(void *data, float seconds)
 		reset_runtime(f);
 	}
 
-	f->status = resolve_targets(f, &t);
-	handle_hotkeys(f, t.cam);
+	st[VIEW_EDIT] = f->status = resolve_targets(f, &t[VIEW_EDIT]);
+	st[VIEW_PROGRAM] = resolve_program(f, &t[VIEW_PROGRAM]);
+	track_program(f, t[VIEW_PROGRAM].scene_src);
+	handle_hotkeys(f, t);
 
-	if (f->status != ST_OK) {
-		f->anim.active = false;
+	for (int i = 0; i < VIEW_COUNT; i++) {
+		if (st[i] != ST_OK)
+			f->views[i].anim.active = false;
+		else if (f->views[i].anim.active)
+			anim_step(&f->views[i].anim, t[i].cam, now);
+	}
+
+	if (st[VIEW_EDIT] != ST_OK && st[VIEW_PROGRAM] != ST_OK) {
 		f->awaiting = false;
 		goto done;
 	}
-
-	if (f->anim.active)
-		anim_step(f, t.cam, now);
 
 	if (f->paused) {
 		if (f->debug)
@@ -796,7 +963,8 @@ static void sidestep_tick(void *data, float seconds)
 	}
 
 	/* Pause when the scene is in neither program nor preview. */
-	if (!obs_source_showing(t.scene_src) && !obs_source_active(t.scene_src)) {
+	if (st[VIEW_PROGRAM] != ST_OK && !obs_source_showing(t[VIEW_EDIT].scene_src) &&
+	    !obs_source_active(t[VIEW_EDIT].scene_src)) {
 		f->awaiting = false;
 		f->want_capture = false;
 		goto done;
@@ -821,11 +989,12 @@ static void sidestep_tick(void *data, float seconds)
 	uint64_t ts;
 	if (sidestep_capture_take(f->capture, &f->frame, &f->frame_size, &w, &h, &ts)) {
 		f->awaiting = false;
-		process_frame(f, &t, w, h, ts, now);
+		process_frame(f, t, st, w, h, ts, now);
 	}
 
 done:
-	targets_release(&t);
+	for (int i = 0; i < VIEW_COUNT; i++)
+		targets_release(&t[i]);
 	pthread_mutex_unlock(&f->lock);
 }
 
@@ -932,7 +1101,8 @@ static void sidestep_update(void *data, obs_data_t *settings)
 	f->debug = debug;
 	f->restore = obs_data_get_bool(settings, S_RESTORE);
 
-	place_state_reset(&f->pstate);
+	for (int i = 0; i < VIEW_COUNT; i++)
+		place_state_reset(&f->views[i].pstate);
 	f->next_check_ns = 0;
 	f->unsettled_since = 0;
 	f->new_content = true;
@@ -1315,7 +1485,7 @@ static void *sidestep_create(obs_data_t *settings, obs_source_t *source)
 	}
 	f->capture = sidestep_capture_create();
 	f->overlay = sidestep_overlay_create();
-	place_state_reset(&f->pstate);
+	reset_views(f);
 
 	/* Filter hotkeys are listed under the parent source in Settings. */
 	f->hk_pause = obs_hotkey_register_source(source, "sidestep.pause", T_("Hotkey.Pause"), hk_pause, f);
@@ -1338,6 +1508,7 @@ static void sidestep_destroy(void *data)
 	sidestep_overlay_destroy(f->overlay);
 	busy_destroy(f->busy);
 	obs_weak_source_release(f->scene_weak);
+	obs_weak_source_release(f->program_weak);
 	bfree(f->frame);
 	bfree(f->scene_name);
 	bfree(f->camera_name);
