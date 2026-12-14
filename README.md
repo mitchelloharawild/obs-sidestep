@@ -11,8 +11,6 @@ Read more about why I made it and how it works in the
 
 ![Animation: the camera moves off slide content, hides when there is no room, and returns to its preferred corner.](docs/sidestep-explainer.gif)
 
-**Status:** early development (v0.2 feature set).
-
 ## Usage
 
 1. Add the **Sidestep** filter to your *content* source (Display Capture,
