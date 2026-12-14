@@ -6,6 +6,9 @@ finds where the content is, and moves the camera to a clear spot — your
 preferred corners first, or anywhere that's least busy — hiding it when
 nowhere is clear.
 
+Read more about why I made it and how it works in the
+[blog post](https://mitchelloharawild.com/blog/obs-sidestep/).
+
 ![Animation: the camera moves off slide content, hides when there is no room, and returns to its preferred corner.](docs/sidestep-explainer.gif)
 
 **Status:** early development (v0.2 feature set).
